@@ -61,11 +61,14 @@ jobs:
       CC: ${{ inputs.candidate_commit }}
       GH_TOKEN: ${{ github.token }}
       FF: python3 tools/publisher/ff_publish.py
+      STOP: ${{ vars.PUBLISH_STOP }} # static setup gate; live state checked independently
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (verify pin at install)
         with:
           path: tools
           persist-credentials: false
+      - name: Check live stop after owner approval
+        run: $FF check-stop --stop "$STOP"
       - name: Fetch the candidate at the reviewed commit
         env:
           KEY: ${{ secrets.CANDIDATES_DEPLOY_KEY }}
@@ -105,7 +108,6 @@ jobs:
             --prelaunch "${PRELAUNCH:-true}" --manifest-out m.json --extract-to _site
       - name: Owner rules (stop, trusted review, baseline, replay, stale, age, live, removals)
         env:
-          STOP: ${{ vars.PUBLISH_STOP }}
           TRUSTED: ${{ vars.TRUSTED_REVIEW_SHA }}
           BASELINE: ${{ vars.BASELINE_SHA256 }}
           BASE: ${{ inputs.base }}
@@ -125,6 +127,8 @@ jobs:
           $FF guard --sha256 "$SHA" --stop "$STOP" --trusted-review-sha "$TRUSTED" --review-sha "$review_blob" \
             --baseline-sha256 "$BASELINE" --releases releases.json --base "$BASE" --reviewed-at "$REVIEWED_AT" \
             --live-ok "$live" $difflag
+      - name: Check live stop before recording intent
+        run: $FF check-stop --stop "$STOP"
       - name: Record intent (draft audit release)
         env:
           RC: ${{ inputs.review_commit }}
@@ -149,6 +153,8 @@ jobs:
         with:
           path: _site
           retention-days: 1
+      - name: Check live stop immediately before deploy
+        run: $FF check-stop --stop "$STOP"
       - id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5 (verify pin at install)
       - name: Check the live site
@@ -162,32 +168,34 @@ jobs:
           echo "REFUSED AUDIT_INCOMPLETE (next run reconciles)"; exit 1
       # Automatic restore: part of what the owner approved. Only the release that was live before this run.
       - name: Prepare restore of the previous release
-        if: steps.live.outcome != 'success' && env.current != 'none'
+        if: steps.deploy.outcome == 'success' && steps.live.outcome == 'failure' && env.current != 'none'
         run: |
-          gh release delete "published/$SHA" -R "$GITHUB_REPOSITORY" --yes || true
           gh release download "$current" -R "$GITHUB_REPOSITORY" -p site.zip -O prev.zip
           $FF unpack --zip prev.zip --tag "$current" --manifest-out prev.json --extract-to _restore
-      - if: steps.live.outcome != 'success' && env.current != 'none'
+      - if: steps.deploy.outcome == 'success' && steps.live.outcome == 'failure' && env.current != 'none'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5 (verify pin at install)
         with:
           name: restore
           path: _restore
           retention-days: 1
-      - if: steps.live.outcome != 'success' && env.current != 'none'
+      - id: restore_deploy
+        if: steps.deploy.outcome == 'success' && steps.live.outcome == 'failure' && env.current != 'none'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5 (verify pin at install)
         with:
           artifact_name: restore
       - name: Record restore and fail
-        if: ${{ !cancelled() && steps.live.outcome != 'success' }} # also when the restore deploy itself failed
+        if: ${{ !cancelled() && steps.deploy.outcome == 'success' && steps.live.outcome == 'failure' }}
+        env:
+          RESTORE_OUTCOME: ${{ steps.restore_deploy.outcome }}
         run: |
-          if [ "$current" != none ]; then
-            ok=$($FF live-check --manifest prev.json --url "$SITE_URL" --timeout 600 >/dev/null && echo true || echo false)
-            prev="${current: -64}"
-            echo "restored after failed live check of $SHA; live check of restore: $ok; run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > notes.txt
-            cp prev.zip site.zip && cp prev.json manifest.json
-            gh release create "restored/$(date -u +%Y%m%dT%H%M%SZ)-$prev" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "Restored ${prev:0:16}" --notes-file notes.txt site.zip manifest.json
-          else
-            gh release delete "published/$SHA" -R "$GITHUB_REPOSITORY" --yes || true
+          if [ "$current" = none ] || [ "$RESTORE_OUTCOME" != success ]; then
+            echo "REFUSED RESTORE_UNVERIFIED"; exit 2
           fi
+          $FF live-check --manifest prev.json --url "$SITE_URL" --timeout 600 >/dev/null || { echo "REFUSED RESTORE_UNVERIFIED"; exit 2; }
+          prev="${current: -64}"
+          echo "restored after failed live check of $SHA; live check of restore: true; run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > notes.txt
+          cp prev.zip site.zip && cp prev.json manifest.json
+          gh release create "restored/$(date -u +%Y%m%dT%H%M%SZ)-$prev" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Restored ${prev:0:16}" --notes-file notes.txt site.zip manifest.json
+          gh release delete "published/$SHA" -R "$GITHUB_REPOSITORY" --yes
           echo "REFUSED LIVE_CHECK_FAILED"; exit 1

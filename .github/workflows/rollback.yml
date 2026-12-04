@@ -26,18 +26,19 @@ jobs:
       contents: write
       pages: write
       id-token: write
+      actions: read # live publisher stop state
     env:
       GH_TOKEN: ${{ github.token }}
       FF: python3 tools/publisher/ff_publish.py
+      STOP: ${{ vars.PUBLISH_STOP }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (verify pin at install)
         with:
           path: tools
           persist-credentials: false
       - name: Choose and unpack the previous release
-        env:
-          STOP: ${{ vars.PUBLISH_STOP }}
         run: |
+          $FF check-stop --stop "$STOP"
           gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft,createdAt,publishedAt > releases.json
           target=$($FF rollback-target --stop "$STOP" --releases releases.json) || { echo "$target"; exit 2; }
           echo "target=$target" >> "$GITHUB_ENV"
@@ -47,6 +48,8 @@ jobs:
         with:
           path: _site
           retention-days: 1
+      - name: Check live stop immediately before rollback
+        run: $FF check-stop --stop "$STOP"
       - id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5 (verify pin at install)
       - name: Check live and record

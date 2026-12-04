@@ -464,6 +464,26 @@ def parse_time(value):
     return t.replace(tzinfo=dt.timezone.utc)
 
 
+def check_live_stop(stop, run=None):
+    """Fail closed on the static gate OR a non-active live publish workflow."""
+    if stop != "false":
+        raise Refused("STOPPED")
+    run = run or subprocess.run
+    try:
+        result = run(
+            ["gh", "api", "--hostname", "github.com",
+             "repos/alifiction/alifiction.github.io/actions/workflows/publish.yml",
+             "--jq", ".state"],
+            capture_output=True, text=True, timeout=12,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refused("STOP_STATE_UNAVAILABLE")
+    if result.returncode != 0 or not result.stdout.strip():
+        raise Refused("STOP_STATE_UNAVAILABLE")
+    if result.stdout.strip() != "active":
+        raise Refused("STOPPED")
+
+
 def guard_publish(*, sha, stop, trusted_review_sha, review_sha, baseline_sha, releases, base, reviewed_at, now, live_ok, removed):
     """Every binding-critical rule for an owner-approved publish. Raises Refused or returns None."""
     if stop != "false":
@@ -584,6 +604,9 @@ def main(argv=None):
     r.add_argument("--chrome", default=os.environ.get("CHROME_BIN", ""))
     r.add_argument("--no-render", action="store_true", help="local tests only; review.yml always renders")
 
+    st = sub.add_parser("check-stop", help="require live publisher enabled and static gate false")
+    st.add_argument("--stop", default="")
+
     g = sub.add_parser("guard", help="publish decision")
     g.add_argument("--sha256", required=True)
     g.add_argument("--stop", default="")
@@ -637,6 +660,9 @@ def main(argv=None):
         with open(os.path.join(a.out, "README.md"), "w", encoding="utf-8") as f:
             f.write(review_markdown(files, d_, a.sha256, shots))
         print("REVIEW pages={} shots={}".format(len(review_pages(d_)), sum(len(s) for s in shots.values())))
+    elif a.cmd == "check-stop":
+        check_live_stop(a.stop)
+        print("STOP gate open")
     elif a.cmd == "guard":
         removed = _load(a.diff)["removed"] if a.diff else []
         guard_publish(
