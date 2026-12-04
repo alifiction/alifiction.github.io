@@ -1,0 +1,193 @@
+# Install as .github/workflows/publish.yml in the PUBLIC repo alifiction/alifiction.github.io (owner only;
+# the branch ruleset keeps it frozen). Started only by review.yml's dispatch token; nothing is deployed until the
+# owner approves the github-pages environment. Every binding-critical check is repeated here from this repo.
+# Public logs: hashes, counts and reason codes only.
+name: publish
+run-name: "Publish ${{ inputs.sha256 }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha256: { description: "Full archive SHA-256", required: true, type: string }
+      candidate_commit: { description: "Candidate commit", required: true, type: string }
+      review_commit: { description: "Review commit", required: true, type: string }
+      base: { description: "Release the review compared against", required: true, type: string }
+      reviewed_at: { description: "UTC review time", required: true, type: string }
+
+permissions: {}
+
+concurrency:
+  group: pages-production
+  cancel-in-progress: false
+
+env:
+  CANDIDATES_REPO: alifiction/ff-release-candidates
+  SITE_URL: https://alifiction.github.io/
+  # GitHub's published SSH host key (verify against docs.github.com "GitHub's SSH key fingerprints" at install).
+  GITHUB_HOST_KEY: "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+
+jobs:
+  announce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Link the owner's review
+        env:
+          SHA: ${{ inputs.sha256 }}
+          CC: ${{ inputs.candidate_commit }}
+          RC: ${{ inputs.review_commit }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ && "$CC" =~ ^[0-9a-f]{40}$ && "$RC" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED BAD_INPUT"; exit 2; }
+          {
+            echo "### Candidate \`${SHA:0:16}…\`"
+            echo "Review before approving: https://github.com/$CANDIDATES_REPO/blob/$RC/review/$SHA/README.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: announce
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment:
+      name: github-pages # required reviewer: owner. Its secret is released only after approval.
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: write # audit releases (tags; the ruleset covers branches only)
+      pages: write
+      id-token: write
+      actions: read # approval record
+    env:
+      SHA: ${{ inputs.sha256 }}
+      CC: ${{ inputs.candidate_commit }}
+      GH_TOKEN: ${{ github.token }}
+      FF: python3 tools/publisher/ff_publish.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (verify pin at install)
+        with:
+          path: tools
+          persist-credentials: false
+      - name: Fetch the candidate at the reviewed commit
+        env:
+          KEY: ${{ secrets.CANDIDATES_DEPLOY_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "REFUSED NO_DEPLOY_KEY"; exit 2; }
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git init -q cand
+          git -C cand fetch -q --depth 1 "git@github.com:$CANDIDATES_REPO.git" "$CC" || { rm -f "$RUNNER_TEMP/key"; echo "REFUSED CANDIDATE_FETCH"; exit 2; }
+          rm -f "$RUNNER_TEMP/key"
+          git -C cand checkout -q FETCH_HEAD
+          [ "$(git -C cand rev-parse HEAD)" = "$CC" ] || { echo "REFUSED COMMIT_MISMATCH"; exit 2; }
+          [ ! -L cand/site.zip ] && [ ! -L cand/candidate.json ] || { echo "REFUSED SYMLINK"; exit 2; }
+          # The review workflow that ran on this commit is the one in it. Bind to its blob, read here, not to any input.
+          [ "$(git -C cand ls-tree -r --name-only HEAD .github)" = ".github/workflows/review.yml" ] || { echo "REFUSED UNTRUSTED_REVIEW"; exit 2; }
+          echo "review_blob=$(git -C cand rev-parse HEAD:.github/workflows/review.yml)" >> "$GITHUB_ENV"
+      - name: Reconcile unfinished releases
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft,createdAt,publishedAt > releases.json
+          for tag in $(jq -r '.[] | select(.isDraft and (.tagName|startswith("published/"))) | .tagName' releases.json); do
+            rm -f draft.json
+            # A draft without its manifest never reached deploy (assets upload before deploy-pages).
+            if gh release download "$tag" -R "$GITHUB_REPOSITORY" -p manifest.json -O draft.json && $FF live-check --manifest draft.json --url "$SITE_URL" --timeout 0; then
+              gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false   # deployed earlier, record finished now
+            else
+              gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes         # never went live
+            fi
+          done
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft,createdAt,publishedAt > releases.json
+      - name: Verify the exact archive
+        env:
+          PRELAUNCH: ${{ vars.PRELAUNCH_REQUIRED }}
+        run: |
+          $FF verify --zip cand/site.zip --sha256 "$SHA" --candidate cand/candidate.json \
+            --prelaunch "${PRELAUNCH:-true}" --manifest-out m.json --extract-to _site
+      - name: Owner rules (stop, trusted review, baseline, replay, stale, age, live, removals)
+        env:
+          STOP: ${{ vars.PUBLISH_STOP }}
+          TRUSTED: ${{ vars.TRUSTED_REVIEW_SHA }}
+          BASELINE: ${{ vars.BASELINE_SHA256 }}
+          BASE: ${{ inputs.base }}
+          REVIEWED_AT: ${{ inputs.reviewed_at }}
+        run: |
+          current=$($FF current-release --releases releases.json)
+          if [ "$current" = none ]; then
+            live=$($FF live-check --manifest m.json --url "$SITE_URL" --timeout 0 >/dev/null && echo true || echo false)
+            difflag=""
+          else
+            gh release download "$current" -R "$GITHUB_REPOSITORY" -p manifest.json -O current.json
+            live=$($FF live-check --manifest current.json --url "$SITE_URL" --timeout 0 >/dev/null && echo true || echo false)
+            $FF diff --manifest m.json --base current.json --out d.json
+            difflag="--diff d.json"
+          fi
+          echo "current=$current" >> "$GITHUB_ENV"
+          $FF guard --sha256 "$SHA" --stop "$STOP" --trusted-review-sha "$TRUSTED" --review-sha "$review_blob" \
+            --baseline-sha256 "$BASELINE" --releases releases.json --base "$BASE" --reviewed-at "$REVIEWED_AT" \
+            --live-ok "$live" $difflag
+      - name: Record intent (draft audit release)
+        env:
+          RC: ${{ inputs.review_commit }}
+        run: |
+          approval=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | select(.state=="approved") | "\(.user.login) at \(.created_at // "unknown time")"] | join(", ")')
+          [ -n "$approval" ] || { echo "REFUSED NO_APPROVAL_RECORD"; exit 2; }
+          cp m.json manifest.json
+          cp cand/site.zip site.zip
+          {
+            echo "archive_sha256: $SHA"
+            echo "approved_by: $approval"
+            echo "candidate_commit: $CC"
+            echo "review: https://github.com/$CANDIDATES_REPO/blob/$RC/review/$SHA/README.md"
+            echo "review_workflow_blob: $review_blob"
+            echo "previous: $current"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > notes.txt
+          gh release create "published/$SHA" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "Published ${SHA:0:16}" --notes-file notes.txt site.zip manifest.json
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5 (verify pin at install)
+        with:
+          path: _site
+          retention-days: 1
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5 (verify pin at install)
+      - name: Check the live site
+        id: live
+        continue-on-error: true
+        run: $FF live-check --manifest m.json --url "$SITE_URL" --timeout 600
+      - name: Finish audit record
+        if: steps.live.outcome == 'success'
+        run: |
+          for i in 1 2 3; do gh release edit "published/$SHA" -R "$GITHUB_REPOSITORY" --draft=false --latest && exit 0; sleep 10; done
+          echo "REFUSED AUDIT_INCOMPLETE (next run reconciles)"; exit 1
+      # Automatic restore: part of what the owner approved. Only the release that was live before this run.
+      - name: Prepare restore of the previous release
+        if: steps.live.outcome != 'success' && env.current != 'none'
+        run: |
+          gh release delete "published/$SHA" -R "$GITHUB_REPOSITORY" --yes || true
+          gh release download "$current" -R "$GITHUB_REPOSITORY" -p site.zip -O prev.zip
+          $FF unpack --zip prev.zip --tag "$current" --manifest-out prev.json --extract-to _restore
+      - if: steps.live.outcome != 'success' && env.current != 'none'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5 (verify pin at install)
+        with:
+          name: restore
+          path: _restore
+          retention-days: 1
+      - if: steps.live.outcome != 'success' && env.current != 'none'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5 (verify pin at install)
+        with:
+          artifact_name: restore
+      - name: Record restore and fail
+        if: ${{ !cancelled() && steps.live.outcome != 'success' }} # also when the restore deploy itself failed
+        run: |
+          if [ "$current" != none ]; then
+            ok=$($FF live-check --manifest prev.json --url "$SITE_URL" --timeout 600 >/dev/null && echo true || echo false)
+            prev="${current: -64}"
+            echo "restored after failed live check of $SHA; live check of restore: $ok; run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > notes.txt
+            cp prev.zip site.zip && cp prev.json manifest.json
+            gh release create "restored/$(date -u +%Y%m%dT%H%M%SZ)-$prev" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Restored ${prev:0:16}" --notes-file notes.txt site.zip manifest.json
+          else
+            gh release delete "published/$SHA" -R "$GITHUB_REPOSITORY" --yes || true
+          fi
+          echo "REFUSED LIVE_CHECK_FAILED"; exit 1

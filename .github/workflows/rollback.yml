@@ -1,0 +1,58 @@
+# Install as .github/workflows/rollback.yml in the PUBLIC repo (owner only). Emergency path: redeploys the
+# release that was live before the current one. Needs the same owner approval (github-pages environment).
+name: rollback
+run-name: "Rollback to previous release"
+
+on:
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: pages-production
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://alifiction.github.io/
+
+jobs:
+  rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FF: python3 tools/publisher/ff_publish.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (verify pin at install)
+        with:
+          path: tools
+          persist-credentials: false
+      - name: Choose and unpack the previous release
+        env:
+          STOP: ${{ vars.PUBLISH_STOP }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft,createdAt,publishedAt > releases.json
+          target=$($FF rollback-target --stop "$STOP" --releases releases.json) || { echo "$target"; exit 2; }
+          echo "target=$target" >> "$GITHUB_ENV"
+          gh release download "$target" -R "$GITHUB_REPOSITORY" -p site.zip -O site.zip
+          $FF unpack --zip site.zip --tag "$target" --manifest-out manifest.json --extract-to _site
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5 (verify pin at install)
+        with:
+          path: _site
+          retention-days: 1
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5 (verify pin at install)
+      - name: Check live and record
+        run: |
+          $FF live-check --manifest manifest.json --url "$SITE_URL" --timeout 600
+          sha="${target: -64}"
+          echo "rollback to $target; run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > notes.txt
+          gh release create "restored/$(date -u +%Y%m%dT%H%M%SZ)-$sha" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Restored ${sha:0:16}" --notes-file notes.txt site.zip manifest.json
