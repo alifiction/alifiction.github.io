@@ -38,6 +38,16 @@ MAX_AGE = dt.timedelta(days=7)
 REQUIRED = {".nojekyll", "index.html", "en/index.html", "404.html"}
 TEXT_SUFFIXES = (".html", ".xml", ".json", ".txt", ".js", ".webmanifest")
 CODE_SUFFIXES = (".js", ".mjs", ".css", ".wasm", ".pagefind")
+# A rebuild may retire immutable, content-fingerprinted build assets. Stable site
+# paths (HTML, feeds, Pagefind runtime, etc.) remain protected against removal.
+ASTRO_FINGERPRINTED_ASSET = re.compile(
+    r"^_astro/[^/]+\.[A-Za-z0-9_-]{5,32}\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|avif|gif|woff2?|ttf|otf)$",
+    re.I,
+)
+PAGEFIND_INDEX_OR_FRAGMENT = re.compile(
+    r"^pagefind/(?:index|fragment)/[^/]+_[0-9a-f]{7,16}\.pf_(?:index|fragment)$"
+)
+PAGEFIND_META = re.compile(r"^pagefind/pagefind\.[^/]+_[0-9a-f]{13}\.pf_meta$")
 # Ported from scripts/verify-dist.mjs (that copy is agent-editable; this one is pinned by the owner).
 FORBIDDEN = [
     re.compile(r"\b[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\b", re.I),
@@ -247,6 +257,19 @@ def is_code(name):
     return name.endswith(CODE_SUFFIXES)
 
 
+def is_rebuild_asset(name):
+    """Only immutable, hash-named generated assets may disappear during a rebuild."""
+    try:
+        safe_path(name)
+    except Refused:
+        return False
+    return bool(
+        ASTRO_FINGERPRINTED_ASSET.fullmatch(name)
+        or PAGEFIND_INDEX_OR_FRAGMENT.fullmatch(name)
+        or PAGEFIND_META.fullmatch(name)
+    )
+
+
 def diff(new_manifest, base_manifest):
     new = new_manifest["files"]
     old = base_manifest["files"] if base_manifest else {}
@@ -360,7 +383,10 @@ def review_markdown(files, d, sha, shots):
         f = fence(active)
         out += ["Active content changes:", "", f, active, f, ""]
     if d["removed"]:
-        out += ["> **Removals:** this candidate deletes live files. Publishing refuses removals unless done by rollback.", ""]
+        out += [
+            "> **Removals:** content pages and stable assets remain blocked. Only hash-named Astro build assets and Pagefind index, fragment and metadata files may be retired by a rebuild.",
+            "",
+        ]
     for i, name in enumerate(pages):
         title, text = page_text(files[name])
         body = "{}\n\n{}".format(title, text)
@@ -506,7 +532,9 @@ def guard_publish(*, sha, stop, trusted_review_sha, review_sha, baseline_sha, re
     age = now - parse_time(reviewed_at)
     if age > MAX_AGE or age < -dt.timedelta(minutes=5):
         raise Refused("EXPIRED")
-    if removed:
+    if not isinstance(removed, list) or any(
+        not isinstance(name, str) or not is_rebuild_asset(name) for name in removed
+    ):
         raise Refused("REMOVAL")
 
 
